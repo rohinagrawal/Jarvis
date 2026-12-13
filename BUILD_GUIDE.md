@@ -4,7 +4,7 @@
 
 **What this is not:** a source of finished code. Claude pairs with you on this project — explaining concepts, reviewing what you write, pushing back on your reasoning the way an interviewer would, unblocking you when you're stuck — but does not hand you working implementations. If you paste this guide's illustrative snippets straight into your codebase without understanding them, you've defeated the point of doing this project at all.
 
-Refer back to `LEARN.md` for concepts as you go. This doc is the "what to build and in what order," not the "what the concept means" — that's LEARN.md's job.
+Refer back to `LEARN.md` for concepts as you go, and to `VISUALS.md` for the matching diagram of each section. This doc is the "what to build and in what order," not the "what the concept means" — that's LEARN.md's job.
 
 ---
 
@@ -30,6 +30,23 @@ Refer back to `LEARN.md` for concepts as you go. This doc is the "what to build 
 - Basic memory (short-term at minimum)
 - One real guardrail (human confirmation before a side-effect action)
 - A small, repeatable eval set (10-15 queries)
+
+**Where each phase fits in the final system:**
+
+```mermaid
+flowchart LR
+    subgraph Ingest["Ingestion (write path)"]
+        D["LEARN.md"] --> C["Chunker<br/>(Phase 1)"] --> E["Gemini embeddings<br/>(Phase 2)"] --> Q[("Qdrant<br/>(Phase 2)")]
+    end
+    subgraph Answer["Answering (read path)"]
+        U["Question"] --> G["Guardrail<br/>(Phase 7)"] --> A["LangGraph agent<br/>+ memory<br/>(Phases 5–6)"]
+        A --> R["Hybrid search + rerank<br/>(Phase 3)"]
+        R --> L["Gemini answer<br/>with citations<br/>(Phase 4)"]
+        L --> OUT["Answer"]
+    end
+    Q --> R
+    EV["Eval set (Phase 8)"] -. "runs against" .-> Answer
+```
 
 Each phase below builds on the last. Don't skip ahead — Phase 4's self-check assumes Phase 2 and 3 are actually done, not stubbed out.
 
@@ -139,6 +156,8 @@ This is recursive/hierarchical chunking (headers → paragraphs → hard token c
 
 **Don't yet:** touch the LLM-facing app. This phase is chunking and reading output, full stop.
 
+
+**Optional stretch (visuals):** diagrams live in `VISUALS.md`, not `LEARN.md`, so Mermaid code doesn't get embedded as prose. If you ever want them inline, extend the chunker to strip fenced code blocks (or keep them out of the embedded text but in the payload) and check the chunk count and contents before and after.
 ---
 
 ## Phase 2 — Embeddings + Vector Store

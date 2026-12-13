@@ -2,6 +2,7 @@
 
 **Built for:** Senior backend engineer (Java/Vert.x background) moving into AI-heavy interview rounds.
 **How to use this:** Read a layer fully before moving to the next — each one assumes the last. Don't skip Layer 1 even if it feels basic; almost every "why does RAG fail" or "why does the agent loop forever" interview question traces back to a Layer 1 gap.
+**Diagrams, memory hooks and videos:** see `VISUALS.md`, which follows the same section numbers.
 
 ---
 

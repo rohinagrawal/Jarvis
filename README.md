@@ -8,26 +8,22 @@ The goal is not just a working assistant, but one where every design choice (chu
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    subgraph Ingest["Ingestion (write path)"]
+        D["LEARN.md"] --> C["Chunker<br/>(Phase 1)"] --> E["Gemini embeddings<br/>(Phase 2)"] --> Q[("Qdrant<br/>(Phase 2)")]
+    end
+    subgraph Answer["Answering (read path)"]
+        U["Question"] --> G["Guardrail<br/>(Phase 7)"] --> A["LangGraph agent<br/>+ memory<br/>(Phases 5–6)"]
+        A --> R["Hybrid search + rerank<br/>(Phase 3)"]
+        R --> L["Gemini answer<br/>with citations<br/>(Phase 4)"]
+        L --> OUT["Answer"]
+    end
+    Q --> R
+    EV["Eval set (Phase 8)"] -. "runs against" .-> Answer
 ```
-            ┌──────────────┐
- Documents ─▶  Chunking    │  hierarchical: ## headers → paragraphs → token-limit cuts
-            └──────┬───────┘
-                   ▼
-            ┌──────────────┐
-            │  Embeddings  │──▶ Vector DB
-            └──────┬───────┘
-                   ▼
-            ┌──────────────┐
- Query ────▶│  Retrieval   │  hybrid (BM25 + dense) + cross-encoder reranking
-            └──────┬───────┘
-                   ▼
-            ┌──────────────┐
-            │  Agent loop  │  LangGraph: tools, short-term memory,
-            │              │  human-in-the-loop guardrail
-            └──────┬───────┘
-                   ▼
-                Answer (Gemini)
-```
+
+Chunking is hierarchical (`##` headings → paragraphs → word-window cuts). Retrieval is hybrid (BM25 + dense) with cross-encoder reranking. The agent has tools, short-term memory and a human-in-the-loop guardrail.
 
 ## Roadmap
 
@@ -85,6 +81,7 @@ Highlights so far:
 | `Jarvis/LLM/` | LLM provider calls (Gemini; a retired GitHub Models call kept as a documented dead-end) |
 | `main.py` | Entry point (currently chunks `LEARN.md` and prints a per-chunk summary) |
 | `BUILD_GUIDE.md` | Phase-by-phase build plan, Decisions Log and Failure Log |
+| `VISUALS.md` | Mermaid diagrams, memory hooks and video/interactive links for every `LEARN.md` section (kept separate so the corpus stays clean) |
 | `LEARN.md` | GenAI concept notes (foundations to production patterns: KV cache, MoE, HyDE, ColBERT, prompt-injection types, PII redaction, calibration, saga/CQRS and more); also the corpus Jarvis retrieves over. The **Topic coverage map** in `BUILD_GUIDE.md` shows which topics the build practises |
 
 ## License
