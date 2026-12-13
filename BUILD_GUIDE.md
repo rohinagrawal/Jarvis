@@ -35,6 +35,49 @@ Each phase below builds on the last. Don't skip ahead — Phase 4's self-check a
 
 ---
 
+## Topic coverage map
+
+Concepts live in `LEARN.md`; this table says where each one is *practised* in this build, or marks it concept-only (you're calling a hosted model, so inference-internals topics are understood, not implemented). Topics marked **Stretch** are optional tasks inside a phase: do them after that phase's main checklist, and log what you observe.
+
+| Topic | Learn in `LEARN.md` | Practise in this project |
+|---|---|---|
+| Speculative decoding, Medusa heads | 4.2 | Concept only |
+| LoRA | 5.2 | Concept only (no fine-tuning in scope) |
+| KV cache and the KV cache effect | 1.5 | Concept only; see prefix caching in Phase 4 |
+| Prefix caching trick | 1.5 | Phase 4 stretch |
+| RoPE scaling, attention sinks, ring attention | 1.5 | Concept only |
+| Mixture of Experts | 1.6 | Concept only |
+| Temperature sampling | 1.4 | Phase 4 stretch |
+| Logit bias | 1.4 | Phase 4 stretch (check whether the Gemini API exposes it) |
+| Tokeniser bias | 1.4 | Phase 4 stretch |
+| Cosine similarity trap | 2.9 | Phase 2 self-check |
+| Retrieval accuracy gap | 2.9 | Phase 8 |
+| HyDE retrieval | 2.9 | Phase 3 stretch |
+| ColBERT late interaction | 2.9 | Phase 3 stretch (optional, Qdrant multi-vector) |
+| Different types of prompt injection | 5.7 | Phase 7 stretch |
+| Injection classifier | 5.7 | Phase 7 stretch |
+| PII redaction | 5.7 | Phase 7 stretch |
+| Differential privacy | 5.7 | Concept only |
+| Calibration problem | 5.8 | Phase 8 stretch |
+| Conformal prediction | 5.8 | Phase 8 stretch |
+| Canary deployments for prompts | 5.9 | Phase 8 stretch |
+| Back-pressure problem | 5.10 | Phase 2 stretch |
+| Bulkhead pattern | 5.10 | Phase 5 stretch |
+| Saga pattern | 5.10 | Phase 7 stretch |
+| CQRS | 5.10 | Phase 2 (ingestion vs query path) |
+| AI evals (scorers, LLM-as-judge, tiers) | 5.11 | Phase 8 |
+| Guardrails | 5.6, 5.7 | Phase 7 |
+| Observability and tracing | 5.11 | Phase 4 stretch |
+| Harness engineering | 6.1 | Phases 7 and 8 together: the guardrail plus the eval set *are* this project's harness |
+| Deploying GenAI applications | 5.3 | Phase 9 stretch |
+| Shipping with AI without hallucinating production down | 6.4 | Whole project: every AI-suggested change is verified by running it; the GitHub Models entry in the Failure Log is a real example |
+| AI debugging | 6.2 | Failure Log: for each bug, note how AI helped locate it and what *you* ran to verify the fix |
+| AI system design | 6.3 | Decisions Log and Phase 9 dry run: note where you used AI to pressure-test a decision, and what you decided against its suggestion |
+
+"Concept only" still means you should be able to answer that section's interview questions in your own words; it just isn't built here.
+
+---
+
 ## Phase 0 — Setup
 
 **Goal:** a working environment and one successful LLM call, nothing else yet.
@@ -78,7 +121,7 @@ Each phase below builds on the last. Don't skip ahead — Phase 4's self-check a
 
 This is recursive/hierarchical chunking (headers → paragraphs → hard token cutoff), same concept as LangChain's `RecursiveCharacterTextSplitter`, derived independently before reading `LEARN.md` 2.1's coverage of it.
 
-**Status:** Complete (`Jarvis/Chunking/tasks.py`, constants in `constants.py`); chunks read and reviewed; self-check answered. On `LEARN.md` it yields 69 chunks, max 325 words (heading included). Token counting is a crude word count (`count_token_approx` in `utils.py`), deliberately swappable later for a real tokenizer.
+**Status:** Complete (`Jarvis/Chunking/tasks.py`, constants in `constants.py`); chunks read and reviewed; self-check answered. On `LEARN.md` it yields 69 chunks, max 325 words (heading included). Token counting is a crude word count (`count_token_approx` in `utils.py`), deliberately swappable later for a real tokenizer. *(2026-12-13: `LEARN.md` was expanded with sections 1.4–1.6, 2.9 and 5.7–5.11 plus an MCP update and a recent-developments appendix, so re-running the chunker now gives 102 chunks, max 340 words, and 15 token-cut chunks. The hard-cut path is no longer rare; re-read a few of those chunks, especially long bullet lists, before Phase 2 embeds them.)*
 
 - [x] Implement the strategy above. Each chunk is a `Chunk_MD(text, section, from_token_cut)`; `section` is the real `##` heading, and that heading line is also prepended to the text of every chunk from the section (its tokens count against the limit, so the body budget is `TOKEN_LIMIT` minus the heading).
 - [x] Print out a handful of actual chunks and read them. Would a chunk on its own, with no surrounding context, make sense to someone who didn't already know the document? Done — reading them showed that chunks cut from the middle of a section (e.g. the hard-cut chunk in 4.1, which starts mid-sentence) lose their topic, which led to the decision to prepend the `##` heading to every chunk.
@@ -109,8 +152,14 @@ This is recursive/hierarchical chunking (headers → paragraphs → hard token c
 - [ ] Embed and store the chunks from Phase 1.
 - [ ] Run several test queries manually and actually read the results — don't trust a similarity score you haven't sanity-checked against your own judgment.
 
+**Also covers (topic coverage map):**
+- **CQRS:** keep ingestion (load → chunk → embed → upsert) as a separate script from querying (embed query → search). The vector index is a read model you can rebuild from `LEARN.md` at any time. Be able to say why that separation helps when you change embedding models.
+- **Stretch, back-pressure:** when you embed all chunks, respect the API's rate limit instead of firing every request at once: batch, cap concurrency, and back off on `429` errors. Note what happens if you don't.
+- **Cosine similarity trap:** see the extra self-check question below.
+
 **Self-check:**
 - Try a query that paraphrases a concept rather than using the document's exact wording. Does retrieval still find the right chunk? If not, that's the vocabulary mismatch problem from LEARN.md — you're not supposed to have solved it yet, you're supposed to have seen it happen.
+- Look at the actual similarity scores for a good match and a bad match across several queries. Could you pick one fixed threshold that works for all of them? (LEARN.md 2.9, the cosine similarity trap.)
 - Try an exact-term query — something like "MCP" or "QLoRA." Does pure vector search reliably surface it? Note what you observe here specifically; it sets up why Phase 3 exists at all, and "I read about hybrid search" is a much weaker interview answer than "I watched vector search fail on an acronym and then fixed it."
 
 ---
@@ -125,6 +174,10 @@ This is recursive/hierarchical chunking (headers → paragraphs → hard token c
 - [ ] Write your own merge/combination logic for the two result sets. Understand what you're doing here rather than calling a library function you can't explain.
 - [ ] Add a reranking pass over the merged shortlist — a cross-encoder model or LLM-as-reranker, your choice, know the trade-off either way.
 - [ ] Re-run the exact same test queries from Phase 2 and compare before/after reranking.
+
+**Stretch (topic coverage map):**
+- **HyDE:** for the same test queries, have Gemini write a short hypothetical answer, embed that instead of the query, and compare the retrieved chunks with plain query embedding. Note where it helps, where it drifts, and the extra latency per query.
+- **ColBERT late interaction (optional):** read how Qdrant's multi-vector points work and decide whether per-token vectors would beat a cross-encoder reranker for this corpus. A written trade-off is enough; implementation is optional.
 
 **Self-check:**
 - In your own words, why can't a cross-encoder just replace vector search entirely, given it's more accurate?
@@ -142,6 +195,14 @@ This is recursive/hierarchical chunking (headers → paragraphs → hard token c
 - [ ] Structure this so you can trace which retrieved chunk contributed to which part of the answer. If you can't do this, you can't debug a wrong answer later, only guess at it.
 - [ ] Deliberately ask something your corpus doesn't cover. Watch what happens.
 
+**Stretch (topic coverage map):**
+- **Temperature sampling:** run the same RAG question at a low and a high temperature several times. What changes, and does temperature 0 give identical answers every run?
+- **Logit bias:** check the current Gemini API docs for logit bias or an equivalent. If it exists, constrain a yes/no relevance check with it; if not, record what the API offers instead (for example structured output).
+- **Tokeniser bias:** count tokens for one paragraph in English and its Hindi translation with the API's token counter, and note the ratio and what it means for cost and context budget.
+- **Prefix caching:** order the prompt as stable system instructions first, retrieved chunks next, the user's question last. Check whether the provider reports cached tokens, and explain why a timestamp at the top of the prompt would break caching.
+
+- **Stretch, observability:** log one structured record per question: prompt version, model, retrieved chunk IDs and scores, input/output tokens, latency and the final answer. Optionally send it as traces to a tool like Langfuse via OpenTelemetry (check current docs first; the GenAI tracing conventions are still changing). Phase 8 and every later debugging session will rely on this.
+
 **Self-check:**
 - What's your actual instruction to the model about only answering from retrieved content, and how confident are you it's being followed rather than just usually working?
 - What did the out-of-corpus query actually do? If it hallucinated, that's your Phase 4 finding, not a failure — go note it in the Failure Log with what you changed in response.
@@ -158,6 +219,9 @@ This is recursive/hierarchical chunking (headers → paragraphs → hard token c
 - [ ] Add at least two tools beyond retrieval — pick something that actually fits your domain rather than a token calculator you'll never use again.
 - [ ] Let the agent decide whether and which tool to call. If you're hardcoding when a tool fires, you've built a chain, not an agent — go back and fix that before moving on.
 - [ ] Add an explicit step/iteration limit so a bad loop can't run forever.
+
+**Stretch (topic coverage map):**
+- **Bulkhead:** give the agent's LLM calls and any background work (such as re-indexing) separate concurrency limits, so one can't starve the other.
 
 **Self-check:**
 - Deliberately try to break it. Give it an ambiguous query, or write a vague tool description on purpose, and watch what goes wrong. What happened, and what did you change? This is genuinely your Layer 4 "why agents fail" interview answer, earned instead of memorised — write it in the Failure Log while it's fresh.
@@ -188,6 +252,12 @@ This is recursive/hierarchical chunking (headers → paragraphs → hard token c
 - [ ] Make the agent pause and require explicit confirmation before that action executes. Not a warning it prints and proceeds past — an actual stop.
 - [ ] Optional: add one input guardrail (reject an obviously out-of-scope query) or output guardrail (validate output against an expected shape) as well.
 
+**Stretch (topic coverage map):**
+- **Saga:** if your side-effect action has more than one step, give each step a compensating action and make the steps idempotent, so a failure halfway can be undone cleanly.
+- **Prompt injection types:** plant an indirect injection in a test copy of the corpus (a chunk telling the model to ignore its instructions) and check what the agent does. Write down which injection type it was and how your design contains it.
+- **Injection classifier:** add a check that scores retrieved chunks for injection before they reach the prompt, and record its false positives on normal `LEARN.md` content (which talks about prompt injection a lot).
+- **PII redaction:** redact emails and phone numbers from user input before it's sent to Gemini and before it's logged, then restore them in the answer if needed.
+
 **Self-check:**
 - What specific failure does this guardrail prevent? Describe a concrete scenario where skipping it causes real harm, not an abstract "it's safer."
 
@@ -203,6 +273,14 @@ This is recursive/hierarchical chunking (headers → paragraphs → hard token c
 - [ ] Run these as an actual script, not copy-paste testing in a terminal.
 - [ ] Re-run this eval set after every meaningful change from here on. This is what "did I just break something" looks like without vibes.
 
+**Also covers (topic coverage map):**
+- **Retrieval accuracy gap:** score retrieval (did the right chunk appear in the top k?) and the final answer separately for every eval query, so a failure can be traced to the retriever or the generator.
+- **Stretch, calibration:** have the model give a confidence with each answer, then compare stated confidence with actual correctness on the eval set. Is it calibrated?
+- **Stretch, conformal prediction:** use part of the eval set as a calibration set to choose a retrieval-score or confidence threshold for "I don't know", and check coverage on the rest.
+- **Stretch, canary deployments for prompts:** version the system prompt (an ID in code), run the eval set against the old and new versions, and only switch when the new one passes. Note what a production canary would add (a traffic split and online metrics).
+
+- **LLM-as-judge (if you use one):** before trusting its scores, compare its verdicts with your own on a handful of cases. Note any bias you see, such as favouring longer answers.
+
 **Definition of done:** one command that prints a pass/fail summary.
 
 ---
@@ -215,6 +293,11 @@ This is recursive/hierarchical chunking (headers → paragraphs → hard token c
 - [ ] Fill in the Failure Log for everything that broke and how you found and fixed it. This is your Layer 6 material, directly.
 - [ ] Do a dry run: explain the whole system out loud, start to finish, in under three minutes, with no code open. If you can't, that's not a failure, that's information about what to revisit before an actual interview.
 - [ ] Replace the default `uv init` README with one that actually describes the architecture, not the boilerplate "Run: `uv run python main.py`" placeholder currently there.
+
+
+**Stretch (topic coverage map):**
+- **Deploying GenAI applications:** put Jarvis behind a minimal interface (a CLI or a small API) with secrets from the environment, timeouts and retries on Gemini and Qdrant calls, and a clear error message when a provider is down. Be ready to explain what you'd add for real traffic (LEARN.md 5.3).
+- **Meta-skill write-up:** for the dry run, prepare one concrete example each of AI debugging (from the Failure Log), AI-assisted system design (from the Decisions Log) and a time you didn't trust AI output until you'd verified it.
 
 ---
 

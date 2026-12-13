@@ -85,7 +85,7 @@ Highlights so far:
 | `Jarvis/LLM/` | LLM provider calls (Gemini; a retired GitHub Models call kept as a documented dead-end) |
 | `main.py` | Entry point (currently chunks `LEARN.md` and prints a per-chunk summary) |
 | `BUILD_GUIDE.md` | Phase-by-phase build plan, Decisions Log and Failure Log |
-| `LEARN.md` | GenAI concept notes; also the corpus Jarvis retrieves over |
+| `LEARN.md` | GenAI concept notes (foundations to production patterns: KV cache, MoE, HyDE, ColBERT, prompt-injection types, PII redaction, calibration, saga/CQRS and more); also the corpus Jarvis retrieves over. The **Topic coverage map** in `BUILD_GUIDE.md` shows which topics the build practises |
 
 ## License
 

@@ -84,6 +84,60 @@ This is the #1 thing interviewers at senior level will push on. If a user's inpu
 
 ---
 
+## 1.4 Decoding Controls: Temperature Sampling, Logit Bias, Tokeniser Bias
+
+### What it actually is
+At every step the model outputs a **logit** (an unnormalised score) for every token in its vocabulary. Softmax turns those logits into probabilities, and a *sampling strategy* picks the next token. Everything in this section is a knob on that last step, or on the tokens themselves.
+
+- **Temperature sampling**: logits are divided by a temperature `T` before softmax. `T < 1` sharpens the distribution (the top token wins more often), `T > 1` flattens it (rarer tokens get picked more), and `T → 0` approaches greedy decoding (always the top token). It is usually combined with **top-k** (sample only from the k most likely tokens) or **top-p / nucleus** (sample from the smallest set of tokens whose probabilities sum to p). Temperature changes *how adventurous* the choice is, not what the model knows: a wrong fact with 90% probability is still picked at low temperature.
+- **"Temperature 0 is deterministic" is a trap**: in production, the same prompt at `T = 0` can still return different text, because of floating-point non-associativity on GPUs, batching with other requests, and (in Mixture-of-Experts models, 1.6) routing differences. Don't promise bit-identical outputs; pin model versions and test for behaviour, not exact strings.
+- **Logit bias**: some APIs let you add a fixed number to the logit of specific token IDs before sampling. A large negative bias effectively bans a token; a large positive one forces it. Typical uses: constrain a classifier to output only `yes`/`no`, ban a word, or stop a model from emitting a specific format. The catch is that it works on **token IDs, not words**: `"yes"`, `" yes"` and `"Yes"` are different tokens, and a word can be several tokens, so you have to know the tokeniser to use it correctly. Not every provider exposes it; structured-output / JSON-schema modes are the more common modern way to constrain output.
+- **Tokeniser bias**: tokenisers (BPE and similar) are trained on data that is mostly English. Text in other languages and scripts (Hindi, Tamil, Arabic) is split into many more tokens per word, so the same sentence costs more, uses more of the context window, and is sometimes handled less well. Numbers are split inconsistently (`2024` may be one token, `20245` two), which is part of why LLMs are weak at digit-level arithmetic. Rare strings can map to under-trained "glitch tokens". In an interview, "tokens ≠ words, and the ratio depends on language" is the core point, with cost and context-budget consequences.
+
+### Interview questions you should expect
+- "You set temperature to 0 and still get different answers on the same prompt. Why?" (GPU floating-point order, batching, MoE routing; providers don't guarantee bit-level determinism. Fix the model version, use seeds where offered, and evaluate behaviour rather than exact text.)
+- "When would you use logit bias instead of just asking the model in the prompt?" (When you need a hard guarantee on a small output set, such as a label from a fixed list. The prompt is a request; the bias is a constraint. Mention the token-ID pitfall and that structured-output modes often do the job better.)
+- "Your product serves English and Hindi users. What changes in cost and quality?" (Hindi text takes more tokens per word, so cost per request and context usage rise and fewer retrieved chunks fit; quality can be lower. Measure tokens per language with the provider's token counter before budgeting.)
+- "Why are LLMs bad at multiplying long numbers?" (Tokenisation splits digits unevenly, so the model doesn't see a consistent digit-by-digit representation; it predicts likely text, not computed results. Give it a calculator tool.)
+
+---
+
+## 1.5 Inference Memory & Long Context: KV Cache, Prefix Caching, RoPE Scaling, Attention Sinks, Ring Attention
+
+### What it actually is
+Generation has two phases. **Prefill** processes the whole prompt in parallel (this drives *time to first token*). **Decode** then produces one token at a time, and each new token has to attend to every token before it. Without help, that would mean recomputing attention over the whole history at every step.
+
+- **KV cache**: during attention, each token produces a key (K) and value (V) vector in every layer. Those don't change once computed, so the server stores them and only computes K/V for the new token at each step. This turns quadratic recomputation into an incremental step, but the cache **grows linearly with sequence length, number of layers, and batch size**, and it lives in GPU memory. That's the **KV cache effect**: long contexts and many concurrent users are limited by memory, not compute, and decode speed is bound by memory bandwidth. Techniques that exist mainly to shrink or manage it include Grouped-Query / Multi-Query Attention (several query heads share one K/V head), KV-cache quantisation, and PagedAttention (vLLM), which allocates the cache in blocks like virtual memory pages to avoid fragmentation.
+- **Prefix caching (the trick)**: if many requests start with the same tokens (a long system prompt, tool definitions, a shared document), the server can keep the KV cache for that prefix and reuse it, skipping prefill for that part. Providers expose this as prompt/context caching, often at a discount. The trick is in prompt layout: **put stable content first and variable content last**. A cache hit needs an exact token prefix match, so inserting a timestamp or the user's name at the top of the prompt silently destroys the hit rate.
+- **RoPE (Rotary Position Embedding)**: instead of adding a position vector, RoPE rotates each query and key vector by an angle that depends on its position, so their dot product depends on *relative* distance. Most open models use it. **RoPE scaling** extends a model beyond the context length it was trained on: *position interpolation* squeezes new positions into the trained range, and *NTK-aware scaling* and *YaRN* stretch the rotation frequencies unevenly so short-range detail survives. These usually work best with a little fine-tuning at the longer length, and quality at the far end of the extended window is lower than in the trained range, which is one reason "supports 1M tokens" doesn't mean "uses 1M tokens well".
+- **Attention sinks**: softmax forces attention weights to sum to 1, so heads that have nothing useful to attend to dump their weight on the first few tokens, regardless of their content. Those tokens act as a "sink". The StreamingLLM work showed that if you run a sliding-window KV cache and evict those first tokens, output quality collapses; keeping a handful of initial sink tokens plus the recent window lets a model stream far past its trained length. Practical takeaway: the start of the sequence is structurally special, not just semantically.
+- **Ring attention**: a way to train or serve sequences too long for one device's memory. The sequence is split into blocks across devices arranged in a ring; each device keeps its query block and passes key/value blocks around the ring, computing attention block by block while overlapping communication with compute. Maximum context then scales with the number of devices. You won't implement it, but it explains how million-token contexts are physically possible.
+
+### Interview questions you should expect
+- "Why does a 128K-token request cost more and run slower than a 4K one, beyond just 'more tokens'?" (Prefill attention cost grows with length, and the KV cache for that request occupies GPU memory for its whole lifetime, reducing how many requests a server can batch. Memory, not FLOPs, is often the bottleneck.)
+- "How would you structure prompts to get the most out of prompt caching?" (Stable prefix first: system prompt, tool schemas, static documents; per-request content last. Never put timestamps or IDs at the top. Monitor the provider's cache-hit metrics.)
+- "A model claims a 1M-token context. What questions do you ask before relying on it?" (Was it trained at that length or extended with RoPE scaling? How does it score on long-context retrieval tests at the far end? What's the latency and cost? Retrieval plus a smaller context is often better.)
+- "What is an attention sink and why does it matter for streaming?" (Initial tokens absorb excess attention; evicting them from a sliding-window cache breaks the model, so streaming systems keep them pinned.)
+- "What does GQA trade off?" (Fewer K/V heads means a smaller KV cache and faster decode, at a small quality cost compared with full multi-head attention.)
+
+---
+
+## 1.6 Mixture of Experts (MoE)
+
+### What it actually is
+In a standard ("dense") transformer every parameter is used for every token. A **Mixture-of-Experts** layer replaces the feed-forward block with many smaller feed-forward "experts" plus a **router** that sends each token to only the top-k of them (often 1 or 2). The model can have a very large *total* parameter count while each token only uses a small *active* subset, so you get more capacity per unit of compute. Mixtral 8x7B (2 of 8 experts per token) made the idea mainstream for open models, and many current frontier and open models use MoE.
+
+Trade-offs that interviewers probe:
+- **Memory doesn't shrink**: all experts must be loaded, so serving needs memory for the total parameter count even though compute follows the active count.
+- **Load balancing**: routers tend to collapse onto a few favourite experts, so training adds auxiliary balancing losses or capacity limits; an overloaded expert drops or delays tokens.
+- **Distributed serving**: experts are spread across GPUs (expert parallelism), so tokens are shuffled between devices every MoE layer, which makes networking a bottleneck.
+- **Experts are not topic specialists** in a human sense; specialisation is learned and often surface-level (syntax, token types), so "the maths expert" is a misleading mental model.
+
+### Interview questions you should expect
+- "An MoE model has 47B total parameters but 13B active. What does that mean for cost and hardware?" (Per-token compute is close to a 13B dense model, but you need memory for all 47B; throughput depends on balancing and inter-GPU communication.)
+- "Why can MoE models be less deterministic?" (Routing decisions can change with batch composition and capacity limits, so the same token can take a different path.)
+- "When would you choose a dense model over an MoE?" (Memory-constrained or single-GPU deployment, simpler serving, predictable latency; MoE pays off at scale where compute per token is the main cost.)
+
 ---
 
 # LAYER 2 — RETRIEVAL & KNOWLEDGE REPRESENTATION
@@ -230,6 +284,31 @@ Standard RAG is a fixed pipeline: always retrieve once, always generate once. **
 
 ---
 
+## 2.9 Retrieval Quality: Cosine Similarity Trap, Retrieval Accuracy Gap, HyDE, ColBERT Late Interaction
+
+### What it actually is
+Sections 2.2–2.3 build the pipeline. This section is about why a pipeline that "returns something" can still be wrong, and two well-known techniques for closing the gap.
+
+- **The cosine similarity trap**: a high cosine score means "these texts are close in this embedding space", which is not the same as "this chunk answers the question". Specific failure modes:
+  - **No absolute threshold**: scores aren't calibrated. 0.82 can be excellent for one query and noise for another, and the range differs between embedding models, so a fixed cut-off like `score > 0.8` breaks silently when you change model or query type. Use ranks and evaluation data, not magic numbers.
+  - **Topical, not answer-bearing**: embeddings capture "aboutness". A chunk that mentions the same terms but doesn't contain the answer can outrank the one that does.
+  - **Negation and small words**: "X is safe" and "X is not safe" often embed very close together.
+  - **Normalisation**: cosine ignores vector length; dot product doesn't. If vectors aren't normalised, the two disagree, and some models are trained for one specifically. Use the metric the model was designed for.
+  - **Query/document asymmetry**: a short question and a long passage live in different regions of the space; models handle this with task types or prefixes (Phase 2's document vs query embeddings).
+- **The retrieval accuracy gap**: the difference between "the right chunk was retrieved" and "the final answer was right". The two fail independently: retrieval can succeed while the model ignores, misreads or is distracted by the chunk (lost in the middle, conflicting chunks), and the model can answer correctly from its own knowledge even when retrieval failed. The practical lesson is to **measure retrieval and generation separately**: recall@k / MRR for the retriever, faithfulness and correctness for the answer. Otherwise you can't tell which half to fix. The phrase is also used for the gap between benchmark retrieval scores and production performance on your own messy data; both meanings argue for an eval set built from your own queries.
+- **HyDE (Hypothetical Document Embeddings)**: instead of embedding the user's question, ask an LLM to write a *hypothetical answer passage*, embed that, and search with it. The fake passage looks like the documents in your index (same length, vocabulary and style), so it bridges the question/document asymmetry, which especially helps when you have no labelled data to tune the retriever. Costs: an extra LLM call of latency and money per query, and if the hypothetical answer is confidently wrong, it pulls retrieval toward wrong content. It's a technique to A/B against plain query embedding, not a default.
+- **ColBERT late interaction**: sits between a bi-encoder and a cross-encoder (2.3). Instead of one vector per text, ColBERT keeps **one vector per token** for both query and document. Scoring uses *MaxSim*: for each query token, take its highest similarity to any document token, then sum those maxima. Document token vectors are precomputed (so it's far cheaper than a cross-encoder at query time), but matching happens at token level (so it's more precise than a single-vector bi-encoder, and better on exact terms). The cost is storage: many vectors per chunk instead of one, which later versions reduce with compression. Some vector databases support multi-vector points for exactly this.
+
+### Interview questions you should expect
+- "Your RAG system filters out chunks with cosine similarity below 0.75. What's wrong with that?" (Scores aren't calibrated across queries or models, so the threshold is arbitrary and drifts with model changes; use top-k plus a reranker, and tune any threshold on an eval set.)
+- "Retrieval recall@5 is 95% but answer accuracy is 70%. Where do you look?" (The generation side: chunk order and lost-in-the-middle, conflicting chunks, prompt instructions, truncation. Measure faithfulness separately from retrieval.)
+- "When does HyDE help and when does it hurt?" (Helps when queries are short and phrased differently from documents, especially with no tuning data; hurts when the LLM's hypothetical answer is wrong or when latency is tight.)
+- "Compare bi-encoder, ColBERT and cross-encoder on cost and accuracy." (Bi-encoder: one vector, cheapest, least precise. ColBERT: per-token vectors with precomputed documents, middle cost, much more storage, strong precision. Cross-encoder: reads query and document together, most accurate, too slow for a first pass, used for reranking.)
+
+---
+
+---
+
 # LAYER 3 — ORCHESTRATION FRAMEWORKS
 
 **A note before this section**: These are Python-first frameworks, and you're coming from a Java/Vert.x background. Interviewers will more often probe whether you understand the *concepts* these frameworks implement (state management, chains of calls, tool routing) than whether you have LangChain's exact API memorized — but you should know the vocabulary and be able to sketch basic code, because "have you actually used this" is a very likely direct question.
@@ -298,6 +377,13 @@ Before MCP, every LLM application that wanted to connect to external tools/data 
 ### What A2A actually is
 **A2A (Agent-to-Agent protocol)**, an open protocol originally introduced by Google, addresses a different connection point: not agent-to-tool (MCP's domain), but **agent-to-agent** — how one autonomous agent discovers, communicates with, and delegates tasks to a *different* agent, potentially built by a different team or vendor, without needing to know its internal implementation. Where MCP standardizes "how does an agent use a tool," A2A standardizes "how does an agent talk to another agent as a peer" — relevant specifically for multi-agent and cross-organization agent systems, where agents need to negotiate tasks and exchange results without shared code.
 
+### 2026 update: the 2026-07-28 specification
+The MCP specification released on 2026-07-28 changed the protocol's core in ways interviewers may probe:
+- **Stateless core**: the `initialize` handshake and the `Mcp-Session-Id` header are gone. Each request carries its own protocol version and capabilities, so any server instance can handle any request, which makes MCP servers much easier to scale behind a load balancer. An optional `server/discover` call lets a client fetch capabilities up front.
+- **Multi round-trip requests** replace long-lived server-initiated streams: a server can ask for more input mid-call, and the client retries with the answer attached.
+- **Gateway-friendly HTTP**: the Streamable HTTP transport adds headers naming the method and target, so gateways and rate limiters can route without parsing the body, and list results carry cache hints.
+- **Deprecations**: some older features (roots, sampling, logging) are deprecated. SDK support lags the spec, so check which revision your SDK implements.
+
 ### Interview questions you should expect
 - "What problem does MCP solve that plain function calling doesn't?" (Standardization — without MCP, tool integration code is bespoke per app/framework; MCP makes tool servers reusable across any compatible client, the same way a REST API is reusable across any HTTP client, rather than hand-wiring a custom integration for every pairing of app and tool.)
 - "Explain the difference between MCP and A2A." (MCP = agent-to-tool/data connectivity; A2A = agent-to-agent communication and task delegation between independent agents — different layers of the same broader interoperability problem.)
@@ -317,6 +403,7 @@ LangGraph isn't the only agent orchestration framework, and interviewers who wor
 - "When would you reach for CrewAI or AutoGen instead of LangGraph?" (Faster prototyping of a role-based or conversational multi-agent pattern where you don't need fine-grained control over every state transition; LangGraph when you need precise, production-grade control over execution flow, error handling, and state — the trade-off is development speed vs. control.)
 - "What's the core philosophical difference between CrewAI's role-based approach and LangGraph's graph-based approach?" (CrewAI abstracts coordination away from you via roles/tasks; LangGraph makes you explicitly define the control flow — higher-level convenience vs. lower-level precision.)
 
+- "What changed in MCP in 2026, and why does it matter for running servers in production?" (The 2026-07-28 spec made the core stateless: no initialize handshake or session ID, version and capabilities on every request. That lets servers scale horizontally like any stateless HTTP service, and gateways can route on headers.)
 ---
 
 # LAYER 4 — AGENTIC AI
@@ -354,11 +441,15 @@ LangGraph isn't the only agent orchestration framework, and interviewers who wor
 ### What it actually is
 This is an **inference-speed optimization**, somewhat orthogonal to the agentic/RAG concepts around it, but it shows up in "how do you make LLM apps fast/cheap in production" questions. Autoregressive generation is inherently sequential — one token at a time, each depending on the last — which is slow. Speculative decoding uses a small, fast "draft" model to generate several candidate tokens ahead speculatively, then the large target model verifies all of them **in a single parallel forward pass** (verification is cheaper than generation because it can be batched/parallelized in ways sequential generation cannot). Accepted tokens are kept; the first rejected token and everything after is discarded and regenerated. Net effect: same output distribution as the large model alone, but faster wall-clock generation because you're doing fewer expensive sequential forward passes through the big model.
 
+### Medusa heads (speculative decoding without a draft model)
+Classic speculative decoding needs a second, smaller draft model that is well aligned with the target, which is extra to train, host and keep in sync. **Medusa** removes it: a few extra lightweight prediction heads are attached to the base model's final hidden state, each guessing a token further ahead (head 1 guesses the token after next, head 2 the one after that, and so on). Their top guesses are combined into a tree of candidate continuations, and the base model verifies the whole tree in a single forward pass using tree-shaped attention, accepting the longest valid prefix. Results reported for it are roughly a 2x or better speedup. Trade-offs: the heads must be trained for each base model, and the acceptance rate (and so the speedup) depends on how predictable the text is; code and boilerplate speed up more than creative writing.
+
 ### Interview questions you should expect
 - "How does speculative decoding preserve the exact same output distribution as the base model, if a smaller model is doing some of the generation?" (The draft tokens are *proposed*, not accepted blindly — the target model verifies each one and only accepts tokens it would have generated itself with matching probability; rejection triggers correction, so the final output distribution is mathematically identical to sampling from the target model alone.)
 - "What determines the speedup you get from speculative decoding?" (How well the draft model's outputs align with the target model's — high acceptance rate = bigger speedup; a poorly matched draft model gives little to no benefit.)
 - "Where does speculative decoding fit in a cost/latency optimization strategy, versus something like caching or batching?" (It's specifically a *generation latency* fix; distinct from prompt caching (reduces repeated-context cost) and request batching (throughput under load) — a full production optimization strategy usually layers several of these together.)
 
+- "How does Medusa differ from draft-model speculative decoding?" (No separate draft model: extra heads on the base model propose several future tokens, and the base model verifies a tree of candidates in one pass. Simpler to serve, but the heads must be trained per model.)
 ---
 
 # LAYER 5 — PRODUCTION CONCERNS
@@ -492,6 +583,125 @@ Multiple current interview breakdowns list "Safety & Security" as a standalone c
 
 ---
 
+## 5.7 Security & Privacy: Prompt Injection Types, Injection Classifiers, PII Redaction, Differential Privacy
+
+### What it actually is
+5.6 lists guardrail categories. This section goes one level deeper on the attacks and the privacy controls interviewers ask about by name.
+
+- **Types of prompt injection** (know the taxonomy, because "how do you defend against prompt injection" is too broad to answer well without it):
+  - **Direct injection**: the user types instructions meant to override the system prompt ("ignore previous instructions and…").
+  - **Indirect injection**: the instructions arrive through content the model reads on the user's behalf: a retrieved document, a web page, an email, a PDF, a tool result. This is the dangerous one for RAG and agents, because the user may be innocent and the attacker never talks to your system directly.
+  - **Stored / persistent injection**: the payload is saved somewhere the model will read again later, such as long-term memory, a shared knowledge base or a ticket, so it fires for future users or sessions.
+  - **Tool and MCP description poisoning**: malicious instructions hidden in a tool's name, description or schema, which the model reads as trusted context.
+  - **Data exfiltration**: the injection makes the model leak data, for example by emitting a Markdown image whose URL carries the user's data to an attacker's server when rendered.
+  - **Obfuscated and multi-turn attacks**: payloads encoded (Base64, other languages, Unicode tricks), split across several messages or documents, or built up gradually over a conversation.
+  - **Multimodal injection**: instructions embedded in images or audio the model processes.
+  - **Jailbreak vs injection**: a jailbreak tries to get the model to break its *safety* policy; an injection tries to hijack *your application's* instructions. They overlap but have different defences and different victims.
+- **Injection classifiers**: a separate, usually small and fast model (often a fine-tuned encoder) that scores text as "looks like an injection" before it reaches the main model; Meta's Prompt Guard is a known open example. Important design points: run it on **retrieved and tool content, not only user input**; it adds latency to every call; it has false positives (legitimate text about prompts and instructions gets flagged) and false negatives (adaptive attackers rephrase until it passes). A classifier is one layer, never the whole defence; the real backstops are least-privilege tools, keeping untrusted content structurally separate from instructions, and human confirmation for consequential actions.
+- **PII redaction**: detect and remove personal data before it leaves your boundary (to a third-party model provider, to logs, to an eval dataset) and before it reaches users who shouldn't see it. Detection mixes **pattern matching** for structured identifiers (emails, phone numbers, card numbers validated with the Luhn check, and in India Aadhaar and PAN numbers) with **NER models** for names and addresses (Microsoft Presidio is a common open-source toolkit). Replacement options: mask (`[EMAIL]`), or **pseudonymise** with consistent placeholders (`PERSON_1`) and keep a mapping so you can restore real values in the final answer without the model ever seeing them. The trade-off is recall versus over-redaction: miss things and you leak; redact too aggressively and the model loses the context it needs to answer.
+- **Differential privacy (DP)**: a mathematical guarantee that the output of a computation barely changes whether or not any single person's data was included, so nobody can infer that a specific individual was in the dataset. It's achieved by adding carefully calibrated random noise; the strength is set by a **privacy budget ε** (smaller ε means more privacy and more noise, so less accuracy). For ML, **DP-SGD** clips each example's gradient and adds noise during training, which limits a model's ability to memorise and later regurgitate individual training records. It's different from redaction: redaction protects data you send at inference time, DP protects people whose data was used to train or to compute statistics.
+
+### Interview questions you should expect
+- "Walk me through the types of prompt injection and which one worries you most for a RAG agent." (Direct, indirect, stored, tool poisoning, exfiltration, obfuscated/multi-turn, multimodal. Indirect is the main risk for RAG and agents because the payload arrives in content the user never wrote.)
+- "Would you rely on an injection classifier?" (As one layer only: run it on retrieved and tool content, accept its false-positive cost, and assume it will be bypassed. Real safety comes from least privilege and human gates on irreversible actions.)
+- "You must send customer support tickets to a third-party LLM. How do you handle PII?" (Detect with regex plus NER, pseudonymise with a reversible mapping held on your side, restore values in the response, redact logs too, and test detection recall on real samples.)
+- "What's the difference between differential privacy and anonymisation?" (Anonymisation removes identifiers but can be reversed by linking with other data; DP gives a provable bound on what can be learned about any individual, at the cost of added noise.)
+
+---
+
+## 5.8 Uncertainty: The Calibration Problem and Conformal Prediction
+
+### What it actually is
+Routing to humans (5.6) and abstaining ("I don't know", 5.1) both depend on knowing when the model is likely wrong. That is harder than it sounds.
+
+- **The calibration problem**: a model is **well calibrated** if, among all answers it gives with 80% confidence, about 80% are correct. LLMs are often poorly calibrated: instruction tuning and RLHF tend to make them sound uniformly confident, and **verbalised confidence** ("I'm 90% sure") is especially unreliable. Token log-probabilities carry more signal but aren't always exposed and don't map cleanly to "the answer is correct". You measure calibration with a **reliability diagram** (confidence buckets plotted against accuracy) and **Expected Calibration Error (ECE)**. It matters because every threshold you set ("escalate below 0.7 confidence") silently assumes the confidence number means something.
+- **Conformal prediction**: a statistical wrapper that turns any model's scores into **prediction sets with a guaranteed coverage rate**, without assuming anything about the model. You hold out a calibration set of labelled examples, compute a "nonconformity" score for each (how wrong the model's score was), and take the quantile that matches your target (say 90%). At prediction time you include every candidate whose score passes that threshold. The guarantee: the true answer is in the set at least 90% of the time, on average. For LLM apps this gives a principled way to decide when to **abstain or escalate** (the set is too large or empty) and how many retrieved chunks or answer options to keep. Caveats: the guarantee holds on average across inputs rather than for each one, and it assumes new data looks like the calibration data (it breaks under distribution shift), so recalibrate when traffic changes.
+
+### Interview questions you should expect
+- "Your agent escalates to a human when its confidence is below 0.7. How do you know 0.7 is right?" (You don't, unless the confidence is calibrated. Build a labelled set, plot a reliability diagram, measure ECE, and pick the threshold from observed accuracy, or use conformal prediction for a coverage guarantee.)
+- "Why not just ask the model how confident it is?" (Verbalised confidence is poorly calibrated, especially after RLHF; log-probs or consistency across multiple samples are better signals, and all of them need validating against real outcomes.)
+- "Explain conformal prediction to a product manager." (A way to say "we'll show a short list that contains the right answer 9 times out of 10", with the size of the list telling you how unsure the model is, guaranteed as long as tomorrow's questions look like the ones we calibrated on.)
+
+---
+
+## 5.9 Canary Deployments for Prompts
+
+### What it actually is
+In an LLM application a prompt change is a **behaviour change to production**, as risky as a code deploy, and offline evals never cover everything real users ask. So prompts get release engineering:
+- **Version prompts as artifacts**: store them in source control or a prompt registry with IDs, review changes like code, and record which prompt version (and which pinned model version) produced every response.
+- **Gate on offline evals first**: the golden set (5.2/5.3, Phase 8 of the build) must pass before any traffic sees the new version.
+- **Canary**: route a small slice of traffic (for example 5%) to the new prompt, compare it against the current version on online metrics (task success, user feedback, refusal rate, escalation rate, format-validation failures, latency, cost per request), and widen gradually.
+- **Shadow mode** (an alternative first step): run the new prompt on real traffic in parallel but show users only the old output, and compare offline.
+- **Automatic rollback**: predefined thresholds that send traffic back to the old version without a human in the loop; keep the old prompt deployable.
+- **The same applies to model upgrades**: a provider's new model version is effectively a new prompt for every prompt you have.
+
+### Interview questions you should expect
+- "How would you ship a change to the system prompt of an assistant used by a million users?" (Version it, pass the offline eval set, canary or shadow it on a small slice, compare online metrics with defined rollback thresholds, then ramp up; log prompt and model versions per response.)
+- "What metrics tell you a prompt canary is failing when there's no ground truth for most requests?" (Proxies: thumbs-down rate, retries and rephrasings, escalation and refusal rates, format/schema failures, response length shifts, cost and latency, plus LLM-as-judge on a sample.)
+- "Why pin model versions?" (A silent model update changes every prompt's behaviour at once, bypassing your canary process.)
+
+---
+
+## 5.10 Distributed-Systems Patterns for LLM Apps: Back-pressure, Bulkhead, Saga, CQRS
+
+### What it actually is
+LLM calls are slow, rate-limited, expensive and occasionally fail, which makes classic distributed-systems patterns more important, not less. This is home ground for a backend engineer: the patterns are the same, only the failure modes are new.
+
+- **The back-pressure problem**: when requests arrive faster than the downstream can serve them (provider rate limits, measured in requests *and tokens* per minute, or your own GPUs), an unbounded queue just grows until memory runs out or every request times out. Back-pressure means the slow component signals upstream to slow down: bounded queues, concurrency limits (semaphores), token-bucket rate limiting that counts tokens rather than only requests, honouring `429` responses and `Retry-After` with exponential backoff and jitter, and **load shedding** (reject or degrade early rather than fail late). For batch work such as embedding a corpus, it's the difference between a job that finishes and one that hammers the API into rate-limit errors.
+- **Bulkhead pattern**: partition resources so one failing or slow part can't drown everything else, like watertight compartments in a ship. Separate concurrency pools or connection pools per dependency (embeddings vs chat completions vs vector DB), per workload (interactive users vs a nightly re-indexing job) or per tenant, each with its own limits and timeouts. Without it, a re-indexing job that consumes the whole rate limit takes the user-facing assistant down with it.
+- **Saga pattern**: how to run a multi-step business transaction across services that can't share one database transaction. Each step has a **compensating action** that undoes it (cancel the hotel booking, refund the charge), and if step 3 fails, the saga runs the compensations for steps 2 and 1. It's coordinated either by a central **orchestrator** or by services reacting to each other's events (**choreography**). Agents make this urgent: an agent that books a flight, then a hotel, then charges a card can fail halfway, and "the LLM will figure it out" is not a rollback strategy. Steps should be idempotent so retries don't double-book, and the orchestration should live in deterministic code, with the LLM proposing actions rather than owning the transaction.
+- **CQRS (Command Query Responsibility Segregation)**: separate the model that handles writes (commands) from the model that serves reads (queries), often in different stores kept in sync through events, accepting eventual consistency. A RAG system is naturally CQRS-shaped: the **write side** is the ingestion pipeline (load, chunk, embed, upsert) and the **read side** is the query path (embed query, retrieve, rerank, generate). The vector index is a read model *derived* from the source documents, so it can be rebuilt from them, re-indexed with a new embedding model without touching the source, and scaled independently of ingestion. The cost is staleness: a document updated a minute ago may not be searchable yet.
+
+### Interview questions you should expect
+- "Your service calls an LLM API with a 1M tokens-per-minute limit and traffic spikes to 3x that. What happens and what do you build?" (Without back-pressure: queue growth, timeouts, cascading retries. Build token-aware rate limiting, bounded queues, backoff with jitter on 429s, load shedding or degraded responses such as a smaller model, and per-workload bulkheads.)
+- "How do you stop a batch re-embedding job from taking down the live assistant?" (Bulkhead: separate rate-limit budgets and concurrency pools for batch and interactive traffic, or separate API keys or quotas; run batch with lower priority.)
+- "Design an agent that books a trip: flight, hotel and payment." (A saga with compensating actions per step, idempotency keys, a deterministic orchestrator owning the transaction state, the LLM only proposing steps, and human confirmation before payment.)
+- "Where does CQRS show up in a RAG architecture?" (Ingestion is the write path, retrieval the read path; the vector index is a rebuildable read model, so you can re-index or swap embedding models independently, at the cost of eventual consistency.)
+
+---
+
+## 5.11 AI Evals, Guardrails & Observability (the production triangle)
+
+### What it actually is
+Three practices that are often discussed separately but only work together:
+- **Evals** answer "is it good enough to ship?" *before* release, and "did this change make it worse?" on every change.
+- **Guardrails** (5.6–5.7) answer "should this specific output be allowed?" *at runtime*, one request at a time, and block or route it.
+- **Observability** answers "what actually happened, and why?" *after the fact*, across real traffic.
+
+Evals without observability can't tell you whether production looks like your test set. Observability without evals shows you failures but gives you no way to prove a fix works. Guardrails without either are unmeasured: you don't know their false-positive rate or what slips past them. Survey data from 2026 shows the common gap: most teams running agents have observability, but only around half run offline evals and fewer still run online evals.
+
+**Evals: what and how**
+- **Evaluate components and the whole**: retrieval (recall@k, MRR), generation (faithfulness to retrieved context, correctness, format), tool use (right tool, right arguments), and end-to-end task success. Component scores tell you *where* it broke; end-to-end tells you *whether* it matters (see the retrieval accuracy gap, 2.9).
+- **Scorer types, cheapest first**:
+  - *Deterministic checks*: schema valid, required field present, the expected tool was called, no banned strings. Fast, free, unambiguous; use them wherever possible.
+  - *Reference-based*: compare with a known answer (exact, fuzzy, or semantic match).
+  - *LLM-as-judge*: another model scores against a rubric or picks the better of two answers. Necessary for open-ended quality, but judges have known biases (they favour the first-shown or longer answer and their own model family's style), so **validate the judge against human labels** on a sample before trusting its numbers, and prefer specific yes/no rubric questions over "rate 1–10".
+  - *Human review*: the ground truth for building and auditing everything above, too slow to run on every change.
+- **Non-determinism**: run each case several times. Report pass rates, not single pass/fail, and distinguish "passes at least once in k tries" from "passes every time in k tries"; for an agent taking actions, the second is the one that matters.
+- **Three tiers** that teams have converged on: fast deterministic checks on every pull request; a nightly or pre-release regression suite with LLM-as-judge scoring; continuous online evaluation of a sampled slice of production traffic (often 5–10%) to catch drift.
+- **The dataset is the asset**: build it from your own queries, and turn every production failure into a new test case. A golden set that never grows stops catching new failure modes.
+- **Agent-specific evals**: task completion, number of steps, tool error rate, recovery after a failed tool call, cost and latency per task. Public agent benchmarks exist (for coding agents, memory, error recovery), but your own task-specific set matters more than any leaderboard.
+
+**Observability: what to capture**
+- **Traces and spans**: one trace per user request, with a child span for each step (query rewriting, retrieval, reranking, each LLM call, each tool call), so you can see the whole decision path, not just the final answer.
+- **On every LLM span**: prompt version and model version, input/output token counts, latency (time to first token and total), cost, finish reason, and errors or retries.
+- **On retrieval and tool spans**: the chunk IDs and scores returned, tool arguments and results.
+- **Linked signals**: user feedback (thumbs up/down), guardrail decisions (what was blocked and why), and eval scores attached to the same trace, so one view shows trace, score, prompt, cost and latency together.
+- **Standards**: OpenTelemetry has *GenAI semantic conventions* that define standard span names and attributes for LLM calls, so traces aren't locked to one vendor. As of late 2026 they are still marked experimental/in development and attribute names are still changing, so check the current spec before depending on specific names. Common tools include Langfuse (open source, with OpenTelemetry support), LangSmith, Arize Phoenix and Datadog's LLM observability.
+- **Dashboards and alerts** on what drifts silently: refusal rate, guardrail block rate, empty-retrieval rate, average tokens per request, cost per day, latency percentiles, user-feedback rate.
+- **Privacy**: traces contain full prompts and outputs, so they contain user data. Apply PII redaction (5.7) before traces are stored, set retention limits, and restrict access.
+
+### Interview questions you should expect
+- "How do you know your LLM feature is working in production?" (Traces with per-step spans, online evals on sampled traffic, dashboards and alerts on drift signals such as refusal rate, cost and latency, plus user feedback, all linked to prompt and model versions so changes can be correlated.)
+- "Your LLM-as-judge says quality went up 8% after a prompt change. Do you believe it?" (Only if the judge has been validated against human labels; check for verbosity and position bias, run multiple trials, and look at the actual diffs on failing cases.)
+- "What's the difference between an eval and a guardrail?" (An eval measures quality across a dataset, offline or sampled online, to make release decisions; a guardrail acts on a single live request to block or route it. Evals also measure guardrails' false-positive and false-negative rates.)
+- "How would you trace a multi-step agent?" (One trace per task, spans for each LLM call, tool call and retrieval, with token, cost, latency and version attributes; use OpenTelemetry-style conventions to avoid lock-in, and redact PII before storage.)
+- "How do you keep an eval set useful over time?" (Feed production failures back in as test cases, re-validate the LLM judge periodically, and retire cases that no longer reflect real usage.)
+
+---
+
+---
+
 # LAYER 6 — THE META-SKILL: SHIPPING WITH AI, NOT JUST BUILDING ON IT
 
 This layer is different from everything above — it's not "know this concept," it's "demonstrate this working discipline." This is increasingly what separates senior/staff-level GenAI interview performance from mid-level: not knowing more acronyms, but showing you've internalized *how to work responsibly at the speed AI enables without the speed causing damage*.
@@ -576,6 +786,15 @@ This term is ambiguous as stated — it could refer to several different things 
 
 **Recommendation**: if this term came from a specific job posting or interviewer, it's worth asking them directly what they mean — guessing wrong here wastes prep time on the wrong thing.
 
+## Recent developments to watch (checked 2026-12-13)
+A short list of developments from 2026 that are durable enough to study, as opposed to individual model releases, which go stale within weeks:
+- **MCP 2026-07-28 specification**: a stateless protocol core (see 3.4).
+- **OpenTelemetry GenAI semantic conventions**: the emerging standard for LLM tracing, still experimental and changing (see 5.11).
+- **Evals as infrastructure**: the three-tier pattern (PR checks, nightly LLM-judge regression, online sampled evals) and the observability-vs-evals adoption gap (see 5.11).
+- **Agent-specific benchmarks** for coding, memory management and error recovery, alongside the open problem of evaluating long-horizon and multi-agent tasks.
+- **Context engineering as a discipline** (see 1.3), with some 2026 research proposing "intent engineering" as a further layer on top. Treat that term as emerging, not established.
+- **Model releases**: the pace is now dozens of releases a month across providers. For interviews, know the *categories* (frontier general models, open-weight models, small on-device models, speech and real-time voice models) and how you'd evaluate a new one for your use case, rather than memorising names.
+
 ## Deprioritized: AGI
 Artificial General Intelligence is a research/philosophy topic, not an implementable system you'll be asked to design. If it comes up, it'll almost certainly be a brief opinion/discussion question ("do you think we're close to AGI," "how would you define it"), not a technical deep-dive. Have a grounded, honest point of view (e.g., current systems are narrow/lack persistent learning and genuine world-models despite fluency — this is a defensible, mainstream technical position) but don't spend real study time here relative to everything else on this list.
 
@@ -597,12 +816,12 @@ Deployed and put on GitHub, even minimally. Being able to say "here's a specific
 
 # SUGGESTED STUDY SEQUENCE
 
-1. **Layer 1 fully** — this is the foundation everything else is built on; rushing this creates gaps that show up everywhere later.
-2. **Layer 2.1–2.5** (Chunking → Vector DB → Reranking → Graph DB → RAG) — build a mental model of the standard pipeline, including the retrieve-then-rerank pattern, before the advanced variants.
+1. **Layer 1 fully** — this is the foundation everything else is built on; rushing this creates gaps that show up everywhere later. 1.4–1.6 (decoding controls, KV cache and long context, MoE) are the inference-internals questions; read them after 1.1–1.3.
+2. **Layer 2.1–2.5** (Chunking → Vector DB → Reranking → Graph DB → RAG) — build a mental model of the standard pipeline, including the retrieve-then-rerank pattern, before the advanced variants. Read 2.9 (retrieval quality: cosine trap, accuracy gap, HyDE, ColBERT) alongside Phases 2–3 of the build.
 3. **Layer 2.6–2.8** (KAG, RAPTOR, Agentic RAG) — these will click fast once 2.1–2.5 are solid; they're each a specific fix to a specific RAG limitation.
 4. **Layer 3** — lighter effort on 3.1–3.3 (focus on concepts over exact APIs unless the role is Python/LangChain-heavy); don't skip 3.4 (MCP/A2A) even though it's new to you — it's increasingly asked as a direct, standalone question, not just background context.
 5. **Layer 4** — agentic concepts; this is where a lot of current interview energy is concentrated, don't rush it.
-6. **Layer 5** — production concerns; this is your natural strength given backend experience — lean into system-design-style answers here, and don't treat 5.6 (Guardrails) as an afterthought — it's frequently its own interview category, not a subset of hallucination discussion.
+6. **Layer 5** — production concerns; this is your natural strength given backend experience — lean into system-design-style answers here, and don't treat 5.6 (Guardrails) as an afterthought — it's frequently its own interview category, not a subset of hallucination discussion. 5.7–5.11 (injection types, PII and privacy, calibration, prompt canaries, back-pressure/bulkhead/saga/CQRS, evals and observability) are where your backend experience pays off most.
 7. **Layer 6** — the meta-skill layer; honestly, you can start forming opinions on this *now*, in parallel with everything else, since it's about judgment and process more than facts to memorize.
 8. **In parallel with all of the above, start the one project** (see above) as early as you reasonably can — it's what turns the rest of this document from recitable facts into defensible experience.
 
